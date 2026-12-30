@@ -32,5 +32,20 @@
 - **Photos (`TC_RAW_*.jpg`):** `p01 = 0.040-0.166`, `p50 = 0.379-0.441`, `p99 = 0.681-0.894`, `blk% = 0.00%` on 12/15 shots.
 - **Videos (`TC_*.mp4`):** `p01 = 0.022-0.032`, `p50 = 0.265-0.277`, `p99 = 0.926-0.960`, `sat50 = 0.455-0.548`.
 
-## Next Hypothesis — Iteration 1
-**Hypothesis:** Using inverse-CCT (mired) interpolated factory DNG `ForwardMatrix1/2 -> Bradford D50->D65 -> Linear Rec.709` in `RawGpuDeveloper.kt` will improve neutral accuracy and reduce mixed-lighting color cast compared to MediaTek's runtime `COLOR_CORRECTION_TRANSFORM`.
+## Iteration 2 — Bounded DRT Pareto Sweep (2026-12-30)
+
+**Tool:** `tiny-cam/optimize_drt.py` (72 configs: `c in {1.10, 1.15, 1.18}`, `fl in {0.000, 0.004, 0.007, 0.010}`, `sg in {1.00, 1.05, 1.08, 1.12, 1.14, 1.18}`, worst-case across `W in {1.40, 1.80, 2.40}`).
+
+| Candidate | `dim` | `bright` | `J_HK` MAE | `+0..+3 EV` Hue Mean / Max | `33^3` `negJac` / `invTet` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Baseline `v0.9.6` (`c=1.18, fl=0.010, sg=1.18`) | **`6.15`** | `7.62` | `5.94` | `3.48°` / `13.00°` | `0` / `0` |
+| Best Bright (`c=1.18, fl=0.010, sg=1.00`) | `8.82` | **`4.68`** | **`1.52`** | `3.25°` / `13.63°` | `0` / `0` |
+
+**Key Findings:**
+1. Dropping `sg` from `1.18` to `1.00` (while keeping `fl = 0.010` for crisp lens-haze blacks) slashes `Bright CAM16-UCS` from `7.62 -> 4.68` and `J_HK MAE` from `5.94 -> 1.52` (`3.9x` improvement) with `0` negative Jacobian voxels and `0` inverted 6-simplex tetrahedra.
+2. **Theorem 2 confirmed:** No single `sg` simultaneously minimizes both `Dim 20 cd/m^2` and `Bright 80 cd/m^2`. Resolve Dim uses `1.14-1.18`; Android phone viewing should target `1.00-1.05`.
+3. **Remaining `hMax` gap (`13.00-13.63°` vs `<= 12.0°` gate):** Likely driven by Stage 1 `gamut_threshold = 0.90` in `RawGpuDeveloper.kt` (vs `0.95` in `v5.1`). Next sweep will add `gamut_threshold` + `abney_fix`.
+
+## Next Hypotheses
+- **Iteration 1:** Compare inverse-CCT (mired) interpolated factory DNG `ForwardMatrix1/2 -> Bradford D50->D65 -> Linear Rec.709` against MediaTek's runtime `COLOR_CORRECTION_TRANSFORM`.
+- **Iteration 3:** Test `gamut_threshold = 0.95` in `optimize_drt.py` to pull `+0..+3 EV` max hue drift below `12.0°`.
