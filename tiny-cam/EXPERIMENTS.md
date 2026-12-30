@@ -46,6 +46,11 @@
 2. **Theorem 2 confirmed:** No single `sg` simultaneously minimizes both `Dim 20 cd/m^2` and `Bright 80 cd/m^2`. Resolve Dim uses `1.14-1.18`; Android phone viewing should target `1.00-1.05`.
 3. **Remaining `hMax` gap (`13.00-13.63°` vs `<= 12.0°` gate):** Likely driven by Stage 1 `gamut_threshold = 0.90` in `RawGpuDeveloper.kt` (vs `0.95` in `v5.1`). Next sweep will add `gamut_threshold` + `abney_fix`.
 
+## Verified Hardware Constraints (vivo V2116 / `mt6781`, 2026-12-30)
+- **DO NOT enable `TONEMAP_MODE_CONTRAST_CURVE` on MediaTek `mt6781`:** Crashes `cameraserver` with a native stack buffer overflow (`__stack_chk_fail`) inside `/vendor/lib64/libcam.isptuning.so` (`NSIspTuning::GgmMgr::array_to_GMA` <- `setTonemapCurve_Red`). Keep default Camera2 ISP curve for video mode (fixed in `tiny-cam v0.9.9`).
+- **Aux lenses locked out for 3rd-party apps on vivo V2116:** Hardware has Camera `2` (`1.65mm`, `3264x2448`, 8MP ultrawide, `FULL` + `RAW`) and logical Camera `4` (`0` + `2`), but vivo Funtouch OS only returns `cameraIdList = [0, 1]` and blocks `getCameraCharacteristics("2")`/`("4")` from non-whitelisted apps. Keep auto-detection in `tiny-cam` so `0.6x` unlocks automatically on open phones (Pixel Pro, Xperia, etc.).
+- **GLSL helper declaration order rule:** Always declare helpers (`cfaKind`) **before** any caller (`fetchLin`) in OpenGL ES 3.0 shaders; never skip a live shot smoke-test after editing `RawGpuDeveloper.kt`.
+
 ## Last Analyzed Media Cutoff
 - **Photos (`TC_RAW_*.jpg`):** `20261230_145941` (`15` shots analyzed pre-`v0.9.6`)
 - **Videos (`TC_*.mp4`):** `20261230_124508` (`2` clips analyzed pre-`v0.9.6`)
