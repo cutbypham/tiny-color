@@ -1,0 +1,181 @@
+// CBP Action 4 D-Log M v5.1 (70-iteration certified cam16_opendrt)
+// Exact 6-stage math matching generate_dlogm_luts.py (luttie model, zero LUT quantization).
+// Defaults: exposure_ev=0.0, surround_gamma=1.14 (Dim Resolve; use 1.19 Dim-opt, 1.34 Dark, 1.00 Bright).
+
+DEFINE_UI_PARAMS(exposure_ev, Exposure EV, DCTLUI_SLIDER_FLOAT, 0.0, -3.0, 3.0, 0.05)
+DEFINE_UI_PARAMS(surround_gamma, Surround Gamma, DCTLUI_SLIDER_FLOAT, 1.14, 0.80, 1.50, 0.01)
+DEFINE_UI_PARAMS(input_range, Input Range, DCTLUI_COMBO_BOX, 0, {RANGE_FULL, RANGE_VIDEO}, {Full, Video 64-940})
+DEFINE_UI_PARAMS(output_eotf, Output EOTF, DCTLUI_COMBO_BOX, 0, {EOTF_BT1886, EOTF_SRGB}, {BT.1886 Gamma 2.4, sRGB})
+
+__DEVICE__ float clamp01(float x) {
+    return _fminf(_fmaxf(x, 0.0f), 1.0f);
+}
+
+__DEVICE__ float dlogm_to_linear_luttie(float c) {
+    const float cut = 0.09f;
+    const float y0 = 0.0054909356f;        // 10^((0.09 - 0.652) / 0.35) - 0.0193
+    const float toe_pow = 2.6731066f;      // (slope0 * cut) / y0
+    if (c >= cut) {
+        return _powf(10.0f, (c - 0.652f) / 0.35f) - 0.0193f;
+    } else if (c > 0.0f) {
+        return y0 * _powf(c / cut, toe_pow);
+    }
+    return 0.0f;
+}
+
+__DEVICE__ float encode_srgb(float c) {
+    float x = clamp01(c);
+    if (x <= 0.0031308f) {
+        return x * 12.92f;
+    }
+    return 1.055f * _powf(x, 1.0f / 2.4f) - 0.055f;
+}
+
+__DEVICE__ float3 transform(int p_Width, int p_Height, int p_X, int p_Y, float p_R, float p_G, float p_B) {
+    float cr = p_R;
+    float cg = p_G;
+    float cb = p_B;
+
+    if (input_range == RANGE_VIDEO) {
+        const float vmin = 64.0f / 1023.0f;
+        const float vspan = (940.0f - 64.0f) / 1023.0f;
+        cr = clamp01((cr - vmin) / vspan);
+        cg = clamp01((cg - vmin) / vspan);
+        cb = clamp01((cb - vmin) / vspan);
+    } else {
+        cr = clamp01(cr);
+        cg = clamp01(cg);
+        cb = clamp01(cb);
+    }
+
+    // Luttie D-Log M linearization
+    float lr = dlogm_to_linear_luttie(cr);
+    float lg = dlogm_to_linear_luttie(cg);
+    float lb = dlogm_to_linear_luttie(cb);
+
+    // M_LUTTIE_DLOGM_TO_REC709 (row-major, row sums = 1.0)
+    float r =  1.2308f * lr - 0.2436f * lg + 0.0128f * lb;
+    float g = -0.0524f * lr + 1.0790f * lg - 0.0266f * lb;
+    float b = -0.0408f * lr - 0.2031f * lg + 1.2439f * lb;
+
+    if (exposure_ev != 0.0f) {
+        float ev_scale = _exp2f(exposure_ev);
+        r *= ev_scale;
+        g *= ev_scale;
+        b *= ev_scale;
+    }
+
+    // Stage 1: C1 asymptotic ACES gamut guard (threshold=0.90, power=1.5)
+    const float gt = 0.90f;
+    const float gscale = 0.10f;
+    const float gp = 1.5f;
+    float ach = _fmaxf(r, _fmaxf(g, b));
+    float ach_safe = _fmaxf(ach, 1e-6f);
+
+    float dr = (ach - r) / ach_safe;
+    if (dr > gt) {
+        float u = (dr - gt) / gscale;
+        dr = gt + gscale * u / _powf(1.0f + _powf(u, gp), 1.0f / gp);
+    }
+    r = _fmaxf(ach - dr * ach_safe, 0.0f);
+
+    float dg = (ach - g) / ach_safe;
+    if (dg > gt) {
+        float u = (dg - gt) / gscale;
+        dg = gt + gscale * u / _powf(1.0f + _powf(u, gp), 1.0f / gp);
+    }
+    g = _fmaxf(ach - dg * ach_safe, 0.0f);
+
+    float db = (ach - b) / ach_safe;
+    if (db > gt) {
+        float u = (db - gt) / gscale;
+        db = gt + gscale * u / _powf(1.0f + _powf(u, gp), 1.0f / gp);
+    }
+    b = _fmaxf(ach - db * ach_safe, 0.0f);
+
+    // Stage 2: C-infinity neutral-preserving L_6 smooth norm
+    float max_c = _fmaxf(r, _fmaxf(g, b));
+    float max_safe = _fmaxf(max_c, 1e-7f);
+    float ur = clamp01(r / max_safe);
+    float ug = clamp01(g / max_safe);
+    float ub = clamp01(b / max_safe);
+    float ur2 = ur * ur; float ug2 = ug * ug; float ub2 = ub * ub;
+    float mean_p = (ur2 * ur2 * ur2 + ug2 * ug2 * ug2 + ub2 * ub2 * ub2) * (1.0f / 3.0f);
+    float n_p = max_c * (mean_p > 0.0f ? _powf(mean_p, 1.0f / 6.0f) : 0.0f);
+
+    // Stage 3: Middle-grey Michaelis-Menten tonescale (contrast=1.15, mid_in=0.18, mid_out=0.20)
+    const float contrast = 1.15f;
+    const float k = 0.55675914f;
+    float np_c = n_p > 0.0f ? _powf(n_p, contrast) : 0.0f;
+    float t_n = np_c / (np_c + k);
+
+    // Stage 4: Highlight-weighted convex Abney counter-matrix + Hunt sat + cubic bleach
+    float rr = n_p > 1e-7f ? (r / _fmaxf(n_p, 1e-7f)) : 1.0f;
+    float rg = n_p > 1e-7f ? (g / _fmaxf(n_p, 1e-7f)) : 1.0f;
+    float rb = n_p > 1e-7f ? (b / _fmaxf(n_p, 1e-7f)) : 1.0f;
+
+    float w_ab = 0.15f * t_n * t_n;
+    float ar = 0.94f * rr + 0.04f * rg + 0.02f * rb;
+    float ag = 0.08f * rr + 0.84f * rg + 0.08f * rb;
+    float ab = 0.12f * rg + 0.88f * rb;
+    rr = rr * (1.0f - w_ab) + ar * w_ab;
+    rg = rg * (1.0f - w_ab) + ag * w_ab;
+    rb = rb * (1.0f - w_ab) + ab * w_ab;
+
+    float w_bleach = 0.72f * (t_n * t_n * t_n);
+    float s_pow = 1.0f + 0.12f * (1.0f - t_n);
+    float sr = rr > 0.0f ? _powf(rr, s_pow) : 0.0f;
+    float sg = rg > 0.0f ? _powf(rg, s_pow) : 0.0f;
+    float sb = rb > 0.0f ? _powf(rb, s_pow) : 0.0f;
+
+    float s_max = _fmaxf(_fmaxf(sr, _fmaxf(sg, sb)), 1e-7f);
+    float qr = sr / s_max; float qg = sg / s_max; float qb = sb / s_max;
+    float qr2 = qr * qr; float qg2 = qg * qg; float qb2 = qb * qb;
+    float qmean = (qr2 * qr2 * qr2 + qg2 * qg2 * qg2 + qb2 * qb2 * qb2) * (1.0f / 3.0f);
+    float s_norm = _fmaxf(s_max * (qmean > 0.0f ? _powf(qmean, 1.0f / 6.0f) : 0.0f), 1e-7f);
+
+    float raw_r = t_n * ((sr / s_norm) * (1.0f - w_bleach) + w_bleach);
+    float raw_g = t_n * ((sg / s_norm) * (1.0f - w_bleach) + w_bleach);
+    float raw_b = t_n * ((sb / s_norm) * (1.0f - w_bleach) + w_bleach);
+
+    // Stage 5: C2 headroom soft-ceiling above t_n
+    float headroom = _fmaxf(1.0f - t_n, 1e-7f);
+    float out_r = raw_r;
+    if (raw_r > t_n) {
+        float u = (raw_r - t_n) / headroom;
+        float u2 = u * u;
+        out_r = t_n + headroom * u / _powf(1.0f + u2 * u2, 0.25f);
+    }
+    float out_g = raw_g;
+    if (raw_g > t_n) {
+        float u = (raw_g - t_n) / headroom;
+        float u2 = u * u;
+        out_g = t_n + headroom * u / _powf(1.0f + u2 * u2, 0.25f);
+    }
+    float out_b = raw_b;
+    if (raw_b > t_n) {
+        float u = (raw_b - t_n) / headroom;
+        float u2 = u * u;
+        out_b = t_n + headroom * u / _powf(1.0f + u2 * u2, 0.25f);
+    }
+
+    // Stage 6: Surround gamma + target EOTF^-1
+    out_r = clamp01(out_r);
+    out_g = clamp01(out_g);
+    out_b = clamp01(out_b);
+    if (surround_gamma != 1.0f) {
+        out_r = out_r > 0.0f ? _powf(out_r, surround_gamma) : 0.0f;
+        out_g = out_g > 0.0f ? _powf(out_g, surround_gamma) : 0.0f;
+        out_b = out_b > 0.0f ? _powf(out_b, surround_gamma) : 0.0f;
+    }
+
+    if (output_eotf == EOTF_SRGB) {
+        return make_float3(encode_srgb(out_r), encode_srgb(out_g), encode_srgb(out_b));
+    }
+    const float inv_24 = 1.0f / 2.4f;
+    return make_float3(
+        out_r > 0.0f ? _powf(out_r, inv_24) : 0.0f,
+        out_g > 0.0f ? _powf(out_g, inv_24) : 0.0f,
+        out_b > 0.0f ? _powf(out_b, inv_24) : 0.0f
+    );
+}
