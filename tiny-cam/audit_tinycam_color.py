@@ -292,12 +292,27 @@ def _load_rgb(path: str, is_video: bool = False) -> tuple[int, int, np.ndarray]:
     return int(pr[0]), int(pr[1]), np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3).astype(np.float32) / 255.0
 
 
-def audit_media_dir(media_dir: Path) -> None:
-    print(f"=== TRACK C: FIELD MEDIA AUDIT ({media_dir}) ===")
+def _extract_ts_key(filename: str) -> str:
+    """Extracts 'YYYYMMDD_HHMMSS' from TC_RAW_YYYYMMDD_HHMMSS_SSS.jpg / TC_YYYYMMDD_HHMMSS_SSS.mp4."""
+    base = os.path.basename(filename)
+    if base.startswith("TC_RAW_"):
+        return base[7:22]
+    if base.startswith("TC_"):
+        return base[3:18]
+    return ""
+
+
+def audit_media_dir(media_dir: Path, since: str | None = None) -> None:
+    label = f"{media_dir}, since>{since}" if since else str(media_dir)
+    print(f"=== TRACK C: FIELD MEDIA AUDIT ({label}) ===")
     photos = sorted(glob.glob(str(media_dir / "TC_RAW_*.jpg")))
     videos = [p for p in sorted(glob.glob(str(media_dir / "TC_*.mp4"))) if os.path.getsize(p) > 0]
+    if since:
+        since_key = since.replace("-", "").replace(":", "").replace(" ", "_")[:15]
+        photos = [p for p in photos if _extract_ts_key(p) > since_key]
+        videos = [p for p in videos if _extract_ts_key(p) > since_key]
     if not photos and not videos:
-        print("No TC_RAW_*.jpg or TC_*.mp4 files found.")
+        print("No new TC_RAW_*.jpg or TC_*.mp4 files found.")
         return
 
     print(f"{'File':32s} {'Size':>9s} {'p01':>5s} {'p50':>5s} {'p99':>5s} {'clip%':>6s} {'blk%':>6s} {'R/G':>5s} {'B/G':>5s} {'sat50':>6s}")
@@ -337,6 +352,7 @@ def main() -> None:
     parser.add_argument("--audit-raw-drt", action="store_true")
     parser.add_argument("--audit-dng-matrices", action="store_true")
     parser.add_argument("--audit-media", type=Path, default=None)
+    parser.add_argument("--since", type=str, default=None, help="Skip media at or before YYYYMMDD_HHMMSS (or 'YYYY-MM-DD HH:MM:SS').")
     args = parser.parse_args()
 
     run_any = args.all or args.audit_video_lut or args.audit_raw_drt or args.audit_dng_matrices or args.audit_media is not None
@@ -347,7 +363,7 @@ def main() -> None:
     if args.all or args.audit_dng_matrices or not run_any:
         audit_dng_matrices()
     if args.audit_media is not None:
-        audit_media_dir(args.audit_media)
+        audit_media_dir(args.audit_media, since=args.since)
 
 
 if __name__ == "__main__":

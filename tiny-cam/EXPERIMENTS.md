@@ -46,6 +46,11 @@
 2. **Theorem 2 confirmed:** No single `sg` simultaneously minimizes both `Dim 20 cd/m^2` and `Bright 80 cd/m^2`. Resolve Dim uses `1.14-1.18`; Android phone viewing should target `1.00-1.05`.
 3. **Remaining `hMax` gap (`13.00-13.63°` vs `<= 12.0°` gate):** Likely driven by Stage 1 `gamut_threshold = 0.90` in `RawGpuDeveloper.kt` (vs `0.95` in `v5.1`). Next sweep will add `gamut_threshold` + `abney_fix`.
 
+## Last Analyzed Media Cutoff
+- **Photos (`TC_RAW_*.jpg`):** `20261230_145941` (`15` shots analyzed pre-`v0.9.6`)
+- **Videos (`TC_*.mp4`):** `20261230_124508` (`2` clips analyzed pre-`v0.9.6`)
+- **Command to check only new shots:** `python tiny-cam/audit_tinycam_color.py --audit-media <folder> --since 20261230_145941`
+
 ## Next Hypotheses
 - **Iteration 1:** Compare inverse-CCT (mired) interpolated factory DNG `ForwardMatrix1/2 -> Bradford D50->D65 -> Linear Rec.709` against MediaTek's runtime `COLOR_CORRECTION_TRANSFORM`.
 - **Iteration 3:** Test `gamut_threshold = 0.95` in `optimize_drt.py` to pull `+0..+3 EV` max hue drift below `12.0°`.
