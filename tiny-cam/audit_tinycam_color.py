@@ -11,6 +11,7 @@ import glob
 import os
 import subprocess
 import warnings
+from datetime import datetime
 from pathlib import Path
 
 import colour
@@ -216,6 +217,27 @@ def audit_video_lut(path: Path) -> None:
     print()
 
 
+def _eotf_smpte170m(encoded: np.ndarray) -> np.ndarray:
+    """Inverse of the BT.709 / SMPTE 170M SDR OETF used by the video encoder."""
+    x = np.clip(encoded, 0.0, 1.0)
+    return np.where(x < 0.081, x / 4.5, np.power((x + 0.099) / 1.099, 1.0 / 0.45))
+
+
+def audit_video_transfer_bridge() -> None:
+    """Red-team the shader's sRGB EOTF -> SMPTE 170M OETF bridge over a dense ramp."""
+    srgb = np.linspace(0.0, 1.0, 65_537, dtype=np.float64)
+    linear = eotf_sRGB(srgb)
+    video = np.where(linear < 0.018, 4.5 * linear, 1.099 * np.power(linear, 0.45) - 0.099)
+    recovered = _eotf_smpte170m(video)
+    linear_error = float(np.max(np.abs(recovered - linear)))
+    code_delta = float(np.max(np.abs(video - srgb)))
+    monotonic = bool(np.all(np.diff(video) >= 0.0))
+    print("=== TRACK B: SDR TRANSFER BRIDGE AUDIT (sRGB -> SMPTE 170M / BT.709) ===")
+    print(f"Samples: {srgb.size} | monotonic: {monotonic} | round-trip linear max error: {linear_error:.3e}")
+    print(f"Largest encoded-code change vs passthrough: {code_delta:.4f} ({code_delta * 255.0:.2f} 8-bit codes)")
+    print("A code-value change is expected: the bridge preserves linear light, not the source transfer code.\n")
+
+
 def audit_raw_drt() -> None:
     print("=== TRACK A: RAW DRT v0.9.6 AUDIT (bounded v5.1, c=1.18, fl=0.010, sg=1.18) ===")
     cc_lin = eotf_sRGB(CC24_SRGB)
@@ -302,24 +324,91 @@ def _extract_ts_key(filename: str) -> str:
     return ""
 
 
+def _capture_time(filename: str) -> datetime | None:
+    key = _extract_ts_key(filename)
+    try:
+        return datetime.strptime(key, "%Y%m%d_%H%M%S") if key else None
+    except ValueError:
+        return None
+
+
+def _linear_color_stats(encoded: np.ndarray, transfer: str) -> tuple[float, float, float, float]:
+    if transfer == "sRGB":
+        linear = eotf_sRGB(np.clip(encoded, 0.0, 1.0))
+    else:
+        linear = _eotf_smpte170m(encoded)
+    y = 0.2126 * linear[:, 0] + 0.7152 * linear[:, 1] + 0.0722 * linear[:, 2]
+    valid = (y >= 0.02) & (y <= 0.80) & (np.max(encoded, axis=1) < 0.98)
+    if not np.any(valid):
+        return float("nan"), float("nan"), float("nan"), 0.0
+    mid = linear[valid]
+    rg = float(np.median(mid[:, 0] / np.maximum(mid[:, 1], 1e-6)))
+    bg = float(np.median(mid[:, 2] / np.maximum(mid[:, 1], 1e-6)))
+    y50 = float(np.median(y[valid]))
+    return rg, bg, y50, float(valid.mean() * 100.0)
+
+
+def audit_photo_video_pairs(media_dir: Path, since: str | None = None) -> None:
+    """Pair each video with its nearest still and compare linearized midtone chroma."""
+    photos = sorted(set(
+        glob.glob(str(media_dir / "TC_*.jpg")) +
+        glob.glob(str(media_dir / "TC_RAW_*.jpg"))
+    ))
+    videos = [p for p in sorted(glob.glob(str(media_dir / "TC_*.mp4"))) if os.path.getsize(p) > 0]
+    if since:
+        since_key = since.replace("-", "").replace(":", "").replace(" ", "_")[:15]
+        photos = [p for p in photos if _extract_ts_key(p) > since_key]
+        videos = [p for p in videos if _extract_ts_key(p) > since_key]
+    if not photos or not videos:
+        print("No photo/video pairs available for comparison.\n")
+        return
+
+    print("=== TRACK C: PAIRED STILL / VIDEO COLOR CONSISTENCY ===")
+    print("JPEG uses an sRGB EOTF assumption; video is decoded with its BT.709 transfer metadata.")
+    print("Ratios are exposure-normalized midtone chroma diagnostics, not color-chart accuracy.\n")
+    photo_times = [(p, _capture_time(p)) for p in photos]
+    for video_path in videos:
+        video_time = _capture_time(video_path)
+        candidates = [(p, t) for p, t in photo_times if t is not None and video_time is not None]
+        if not candidates:
+            continue
+        photo_path, photo_time = min(candidates, key=lambda item: abs((item[1] - video_time).total_seconds()))
+        gap_s = abs((photo_time - video_time).total_seconds())
+        _, _, photo_rgb = _load_rgb(photo_path, False)
+        _, _, video_rgb = _load_rgb(video_path, True)
+        p_rg, p_bg, p_y50, p_coverage = _linear_color_stats(photo_rgb, "sRGB")
+        v_rg, v_bg, v_y50, v_coverage = _linear_color_stats(video_rgb, "BT.709")
+        d_rg = float(np.log2(v_rg / p_rg)) if p_rg > 0.0 and v_rg > 0.0 else float("nan")
+        d_bg = float(np.log2(v_bg / p_bg)) if p_bg > 0.0 and v_bg > 0.0 else float("nan")
+        print(f"Video {os.path.basename(video_path)} <-> still {os.path.basename(photo_path)} ({gap_s:.1f}s apart)")
+        print(f"  linear midtone R/G: {p_rg:.3f} -> {v_rg:.3f} ({d_rg:+.3f} EV); B/G: {p_bg:.3f} -> {v_bg:.3f} ({d_bg:+.3f} EV)")
+        print(f"  linear midtone Y50: {p_y50:.3f} -> {v_y50:.3f}; selected pixels: {p_coverage:.1f}% -> {v_coverage:.1f}%")
+    print()
+
+
 def audit_media_dir(media_dir: Path, since: str | None = None) -> None:
     label = f"{media_dir}, since>{since}" if since else str(media_dir)
     print(f"=== TRACK C: FIELD MEDIA AUDIT ({label}) ===")
-    photos = sorted(glob.glob(str(media_dir / "TC_RAW_*.jpg")))
+    # TinyCam now saves HAL JPEGs as TC_*.jpg (not TC_RAW_*.jpg).
+    photos = sorted(set(
+        glob.glob(str(media_dir / "TC_*.jpg")) +
+        glob.glob(str(media_dir / "TC_RAW_*.jpg"))
+    ))
     videos = [p for p in sorted(glob.glob(str(media_dir / "TC_*.mp4"))) if os.path.getsize(p) > 0]
     if since:
         since_key = since.replace("-", "").replace(":", "").replace(" ", "_")[:15]
         photos = [p for p in photos if _extract_ts_key(p) > since_key]
         videos = [p for p in videos if _extract_ts_key(p) > since_key]
     if not photos and not videos:
-        print("No new TC_RAW_*.jpg or TC_*.mp4 files found.")
+        print("No new TC_*.jpg or TC_*.mp4 files found.")
         return
 
-    print(f"{'File':32s} {'Size':>9s} {'p01':>5s} {'p50':>5s} {'p99':>5s} {'clip%':>6s} {'blk%':>6s} {'R/G':>5s} {'B/G':>5s} {'sat50':>6s}")
+    print("Percentiles, clip/black fractions, ratios, and saturation below use encoded RGB code values (Y'), not linear luminance.")
+    print(f"{'File':32s} {'Size':>9s} {'Yp01':>5s} {'Yp50':>5s} {'Yp99':>5s} {'clip%':>6s} {'blk%':>6s} {'R/G':>5s} {'B/G':>5s} {'sat50':>6s}")
     for path in photos:
         w, h, arr = _load_rgb(path, False)
-        y = 0.2126 * arr[:, 0] + 0.7152 * arr[:, 1] + 0.0722 * arr[:, 2]
-        p01, p50, p99 = np.percentile(y, [1, 50, 99])
+        y_prime = 0.2126 * arr[:, 0] + 0.7152 * arr[:, 1] + 0.0722 * arr[:, 2]
+        p01, p50, p99 = np.percentile(y_prime, [1, 50, 99])
         clip = (np.max(arr, axis=1) >= 0.992).mean() * 100
         blk = (np.min(arr, axis=1) <= 0.012).mean() * 100
         rg = arr[:, 0].mean() / max(arr[:, 1].mean(), 1e-6)
@@ -331,8 +420,8 @@ def audit_media_dir(media_dir: Path, since: str | None = None) -> None:
 
     for vpath in videos:
         w, h, arr = _load_rgb(vpath, True)
-        y = 0.2126 * arr[:, 0] + 0.7152 * arr[:, 1] + 0.0722 * arr[:, 2]
-        p01, p50, p99 = np.percentile(y, [1, 50, 99])
+        y_prime = 0.2126 * arr[:, 0] + 0.7152 * arr[:, 1] + 0.0722 * arr[:, 2]
+        p01, p50, p99 = np.percentile(y_prime, [1, 50, 99])
         clip = (np.max(arr, axis=1) >= 0.992).mean() * 100
         blk = (np.min(arr, axis=1) <= 0.012).mean() * 100
         rg = arr[:, 0].mean() / max(arr[:, 1].mean(), 1e-6)
@@ -346,24 +435,30 @@ def audit_media_dir(media_dir: Path, since: str | None = None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Audit tiny-cam natural color pipelines.")
-    parser.add_argument("--all", action="store_true", help="Run video LUT, RAW DRT, and DNG matrix audits.")
+    parser.add_argument("--all", action="store_true", help="Run video LUT, transfer bridge, RAW DRT, and DNG matrix audits.")
     parser.add_argument("--audit-video-lut", action="store_true")
+    parser.add_argument("--audit-video-transfer", action="store_true")
     parser.add_argument("--lut-path", type=Path, default=DEFAULT_LUT)
     parser.add_argument("--audit-raw-drt", action="store_true")
     parser.add_argument("--audit-dng-matrices", action="store_true")
     parser.add_argument("--audit-media", type=Path, default=None)
+    parser.add_argument("--compare-pairs", action="store_true", help="Compare nearest still/video captures after their transfer functions are decoded.")
     parser.add_argument("--since", type=str, default=None, help="Skip media at or before YYYYMMDD_HHMMSS (or 'YYYY-MM-DD HH:MM:SS').")
     args = parser.parse_args()
 
-    run_any = args.all or args.audit_video_lut or args.audit_raw_drt or args.audit_dng_matrices or args.audit_media is not None
+    run_any = args.all or args.audit_video_lut or args.audit_video_transfer or args.audit_raw_drt or args.audit_dng_matrices or args.audit_media is not None
     if args.all or args.audit_video_lut or not run_any:
         audit_video_lut(args.lut_path)
+    if args.all or args.audit_video_transfer or not run_any:
+        audit_video_transfer_bridge()
     if args.all or args.audit_raw_drt or not run_any:
         audit_raw_drt()
     if args.all or args.audit_dng_matrices or not run_any:
         audit_dng_matrices()
     if args.audit_media is not None:
         audit_media_dir(args.audit_media, since=args.since)
+        if args.compare_pairs:
+            audit_photo_video_pairs(args.audit_media, since=args.since)
 
 
 if __name__ == "__main__":

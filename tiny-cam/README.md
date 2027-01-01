@@ -53,14 +53,16 @@ Rigorous, reproducible color-science research workspace for **tiny-cam** (`com.c
 
 ## How to Run the Audit Script
 
-Using the workspace Python 3.12 color venv (`numpy`, `scipy`, `colour-science`):
+Using the workspace Python 3.12 color venv (`numpy`, `scipy`, `colour-science`): `--all` also checks the sRGB-to-SMPTE 170M transfer bridge on a dense code ramp.
 
 ```powershell
 & "$env:LOCALAPPDATA\cbp-color-venv\Scripts\python.exe" research\natural-color\audit_tinycam_color.py --all
 ```
 
-To also audit a local folder of `TC_RAW_*.jpg` and `TC_*.mp4` captures (kept out of Git under `research/natural-color/samples/`):
+To also audit a local folder of TinyCam `TC_*.jpg` and `TC_*.mp4` captures (kept out of Git under `research/natural-color/samples/`):
 
 ```powershell
-& "$env:LOCALAPPDATA\cbp-color-venv\Scripts\python.exe" research\natural-color\audit_tinycam_color.py --all --audit-media research\natural-color\samples
+& "$env:LOCALAPPDATA\cbp-color-venv\Scripts\python.exe" research\natural-color\audit_tinycam_color.py --all --audit-media research\natural-color\samples --compare-pairs
 ```
+
+The media audit accepts TinyCam's current `TC_*.jpg` HAL JPEG names as well as older `TC_RAW_*.jpg` names. It labels encoded-domain percentiles as `Y'`; `--compare-pairs` decodes JPEG sRGB and video BT.709 transfer functions before reporting midtone channel-balance and luminance consistency.
